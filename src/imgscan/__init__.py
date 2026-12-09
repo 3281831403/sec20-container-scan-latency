@@ -5,23 +5,47 @@ from __future__ import annotations
 import struct
 
 _MAGIC = b"S20C"
-_MIN_KEEP = 6
+
+# Serialization budget: 6-byte header (magic + uint16 count) plus two bytes
+# per retained id, capped so the payload can never exceed 90 bytes on disk.
+_MAX_KEEP = (90 - 6) // 2
+# An id is fingerprint-worthy only when the samples carrying it are mostly
+# red. Shared ids appear in both classes and fail this precision gate; the
+# ids that define a red image dominate the positive class and pass it.
+_MIN_PRECISION = 0.75
 
 
 def fit(samples):
     if not samples:
         raise ValueError("samples are required")
-    support = {}
+    pos_hits = {}
+    neg_hits = {}
     for item in samples:
+        table = pos_hits if item.get("y") == 1 else neg_hits
         for raw in item["cves"]:
             code = int(raw)
-            support[code] = support.get(code, 0) + 1
-    span = max(support) + 1 if support else 0
-    limit = span // 8
-    if limit < _MIN_KEEP:
-        limit = _MIN_KEEP
-    ranked = sorted(support, key=lambda code: (-support[code], code))
-    return {"keep": sorted(ranked[:limit])}
+            table[code] = table.get(code, 0) + 1
+
+    candidates = []
+    for code, pos_count in pos_hits.items():
+        neg_count = neg_hits.get(code, 0)
+        total = pos_count + neg_count
+        if pos_count > neg_count and pos_count / total >= _MIN_PRECISION:
+            candidates.append(code)
+
+    # Safety cap: the gate alone already stays well under budget on real
+    # workloads; ranking by class separation guarantees the budget even for
+    # pathological inputs.
+    if len(candidates) > _MAX_KEEP:
+        candidates.sort(
+            key=lambda code: (
+                -(pos_hits[code] - neg_hits.get(code, 0)),
+                -pos_hits[code],
+                code,
+            )
+        )
+        candidates = candidates[:_MAX_KEEP]
+    return {"keep": sorted(candidates)}
 
 
 def score(model, queries):
